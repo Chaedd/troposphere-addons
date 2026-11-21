@@ -580,6 +580,14 @@ end
 -- Événements
 -------------------------------------------------------------------------------
 
+local containerHooked = false
+local function HookContainer()
+  if containerHooked or not CompactPartyFrame then return end
+  containerHooked = true
+  CompactPartyFrame:HookScript("OnShow", LayoutSoon)
+  CompactPartyFrame:HookScript("OnHide", LayoutSoon)
+end
+
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
 ev:SetScript("OnEvent", function(self, event, arg1)
@@ -596,11 +604,25 @@ ev:SetScript("OnEvent", function(self, event, arg1)
     if EventRegistry and EventRegistry.RegisterCallback then
       pcall(EventRegistry.RegisterCallback, EventRegistry, "EditMode.Exit", LayoutSoon, ns)
     end
-    if CompactPartyFrame then
-      CompactPartyFrame:HookScript("OnShow", LayoutSoon)
-      CompactPartyFrame:HookScript("OnHide", LayoutSoon)
+    HookContainer()
+    -- CompactPartyFrame n'existe qu'à la première entrée dans un groupe : on s'y accroche à sa création.
+    if CompactPartyFrame_Generate then
+      hooksecurefunc("CompactPartyFrame_Generate", function() HookContainer(); LayoutSoon() end)
     end
-    if CompactPartyFrame_Generate then hooksecurefunc("CompactPartyFrame_Generate", LayoutSoon) end
+    -- Blizzard change l'unité d'un cadre (arrivée d'un joueur, tri par rôle, fin d'un chargement)
+    -- sans forcément envoyer d'événement de groupe après : sans ça, la rangée garde l'ancienne unité
+    -- ou reste masquée jusqu'au prochain changement de groupe.
+    if CompactUnitFrame_SetUnit then
+      hooksecurefunc("CompactUnitFrame_SetUnit", function(frame)
+        for i = 1, 5 do
+          if frame == _G["CompactPartyFrameMember" .. i] then LayoutSoon() return end
+        end
+      end)
+    end
+  elseif event == "PLAYER_ENTERING_WORLD" then
+    -- Après un écran de chargement, les unités des cadres arrivent parfois un peu plus tard.
+    LayoutSoon()
+    C_Timer.After(1, Layout)
   elseif event == "UNIT_AURA" then
     if secret(arg1) then return end
     for _, row in pairs(rows) do

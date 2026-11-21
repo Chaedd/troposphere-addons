@@ -167,8 +167,10 @@ end
 
 local ApplyAll, SetUnlocked
 
--- Blizzard replace ses cadres à chaque changement de groupe ou passage en mode Édition :
--- on remet notre disposition juste après, une seule fois même si plusieurs appels arrivent d'un coup.
+-- Blizzard replace ses cadres à chaque changement de groupe, de zone ou passage en mode Édition.
+-- Le cadre touché est remis à sa place tout de suite, dans le même appel : il n'est jamais dessiné
+-- à la position de Blizzard, donc il ne saute pas. Un passage complet suit à l'image d'après,
+-- une seule fois même si plusieurs appels arrivent d'un coup, pour rattraper le reste.
 local scheduled = false
 local function ApplySoon()
   if scheduled then return end
@@ -176,14 +178,16 @@ local function ApplySoon()
   C_Timer.After(0, function() scheduled = false; ApplyAll() end)
 end
 
-local function OnBlizzardChange()
+local function OnBlizzardChange(f)
   if applying or not DB or not DB.enabled then return end
+  local slot = hooked[f]
+  if type(slot) == "table" and slot.style == Style() then ApplyFrame(slot.style, slot.index) end
   ApplySoon()
 end
 
-local function HookFrame(f)
+local function HookFrame(f, style, i)
   if not f or hooked[f] then return end
-  hooked[f] = true
+  hooked[f] = { style = style, index = i }
   hooksecurefunc(f, "SetPoint", OnBlizzardChange)
   hooksecurefunc(f, "SetSize", OnBlizzardChange)
   hooksecurefunc(f, "SetWidth", OnBlizzardChange)
@@ -199,7 +203,7 @@ function ApplyAll()
   if InCombatLockdown() then pendingCombat = true return end
   pendingCombat = false
   local style = Style()
-  for i = 1, SLOTS[style] do HookFrame(GetFrame(style, i)) end
+  for i = 1, SLOTS[style] do HookFrame(GetFrame(style, i), style, i) end
   -- Pas encore de disposition : on attend que Blizzard affiche le groupe pour partir de sa position.
   local first = GetFrame(style, 1)
   local L = Layout(style)
@@ -703,6 +707,16 @@ end
 -- Événements
 -------------------------------------------------------------------------------
 
+local containerHooked = {}
+local function HookContainers()
+  for _, c in ipairs({ CompactPartyFrame or false, PartyFrame or false }) do
+    if c and not containerHooked[c] then
+      containerHooked[c] = true
+      c:HookScript("OnShow", ApplySoon)
+    end
+  end
+end
+
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
 ev:SetScript("OnEvent", function(self, event, arg1)
@@ -723,8 +737,21 @@ ev:SetScript("OnEvent", function(self, event, arg1)
     if EventRegistry and EventRegistry.RegisterCallback then
       pcall(EventRegistry.RegisterCallback, EventRegistry, "EditMode.Exit", ApplySoon, ns)
     end
-    if CompactPartyFrame then CompactPartyFrame:HookScript("OnShow", ApplySoon) end
-    if PartyFrame then PartyFrame:HookScript("OnShow", ApplySoon) end
+    self:RegisterEvent("EDIT_MODE_LAYOUTS_UPDATED")
+    HookContainers()
+    -- Les cadres style raid sont créés à la première entrée dans un groupe, après le chargement :
+    -- on surveille leur création pour les reprendre aussitôt, sans attendre le prochain événement.
+    if CompactPartyFrame_Generate then
+      hooksecurefunc("CompactPartyFrame_Generate", function() HookContainers(); ApplyAll() end)
+    end
+    if CompactPartyFrame_RefreshMembers then
+      hooksecurefunc("CompactPartyFrame_RefreshMembers", function() if DB and DB.enabled then ApplyAll() end end)
+    end
+  elseif event == "PLAYER_ENTERING_WORLD" then
+    -- Après un écran de chargement, Blizzard replace encore ses cadres un peu plus tard
+    -- (mode Édition, échelle de l'interface) : un second passage rattrape ces retards.
+    ApplySoon()
+    C_Timer.After(1, ApplyAll)
   elseif event == "PLAYER_REGEN_DISABLED" then
     if unlocked then
       SetUnlocked(false)
