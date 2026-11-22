@@ -111,7 +111,7 @@ local function Arrange(style)
     -- Première fois : on part de l'endroit où Blizzard affiche le premier cadre.
     local f = GetFrame(style, 1)
     local left, top = f and f:GetLeft(), f and f:GetTop()
-    if f and f:IsVisible() and left and top and not secret(left) and not secret(top) then
+    if f and f:IsVisible() and not secret(left) and not secret(top) and left and top then
       local e = f:GetEffectiveScale()
       x, y = left * e, top * e
     else
@@ -145,8 +145,18 @@ end
 local function DoApply(style, f, s)
   if style == "compact" then f:SetSize(s.w, s.h) else f:SetScale(s.scale / 100) end
   local e = f:GetEffectiveScale()
+  if secret(e) or not e or e <= 0 then return end
   f:ClearAllPoints()
   f:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", s.x / e, s.y / e)
+end
+
+-- Une même erreur n'est montrée qu'une fois : la vérification régulière la referait sinon sans arrêt.
+local reported = {}
+local function ReportOnce(err)
+  local key = tostring(err)
+  if reported[key] then return end
+  reported[key] = true
+  geterrorhandler()(err)
 end
 
 local function ApplyFrame(style, i)
@@ -157,7 +167,7 @@ local function ApplyFrame(style, i)
   applying = true
   local ok, err = pcall(DoApply, style, f, s)
   applying = false
-  if not ok then geterrorhandler()(err) end
+  if not ok then ReportOnce(err) end
 end
 
 local function UpdateBorder()
@@ -213,6 +223,49 @@ function ApplyAll()
   if unlocked then SetUnlocked(true) end
 end
 ns.ApplyAll = ApplyAll
+
+-- Vrai si le cadre est encore à la place et à la taille enregistrées.
+-- Une valeur protégée qu'on ne peut pas lire compte comme « en place » : on n'y touche pas.
+local function near(a, b) return math.abs(a - b) <= 0.5 end
+local function InPlace(style, f, s)
+  local n = f:GetNumPoints()
+  if secret(n) then return true end
+  if n ~= 1 then return false end
+  local p, rel, rp, x, y = f:GetPoint(1)
+  if secret(p) or secret(rp) or secret(x) or secret(y) then return true end
+  if p ~= "TOPLEFT" or rel ~= UIParent or rp ~= "BOTTOMLEFT" then return false end
+  local e = f:GetEffectiveScale()
+  if secret(e) or not e or e <= 0 then return true end
+  if not (near(x, s.x / e) and near(y, s.y / e)) then return false end
+  if style == "compact" then
+    local w, h = f:GetWidth(), f:GetHeight()
+    if secret(w) or secret(h) then return true end
+    return near(w, s.w) and near(h, s.h)
+  end
+  local sc = f:GetScale()
+  if secret(sc) then return true end
+  return math.abs(sc - s.scale / 100) < 0.005
+end
+
+-- Filet de sécurité : Blizzard replace parfois ses cadres par un chemin qu'aucun crochet ne voit
+-- (mode Édition, mise à jour du groupe, passage de niveau). Quatre fois par seconde, hors combat,
+-- on vérifie chaque cadre et on remet seulement ceux qui ont bougé.
+local function Watch()
+  if not DB or not DB.enabled or InCombatLockdown() or not IsInGroup() then return end
+  local style = Style()
+  local L = Layout(style)
+  for i = 1, SLOTS[style] do
+    local f, s = GetFrame(style, i), L[i]
+    local m = movers[style .. i]
+    if f and s and s.x and not (m and (m.moving or m.sizing)) then
+      local ok, inPlace = pcall(InPlace, style, f, s)
+      if ok and not inPlace then
+        HookFrame(f, style, i)
+        ApplyFrame(style, i)
+      end
+    end
+  end
+end
 
 -------------------------------------------------------------------------------
 -- Poignées : un rectangle par place, à glisser et à étirer
@@ -738,6 +791,7 @@ ev:SetScript("OnEvent", function(self, event, arg1)
       pcall(EventRegistry.RegisterCallback, EventRegistry, "EditMode.Exit", ApplySoon, ns)
     end
     self:RegisterEvent("EDIT_MODE_LAYOUTS_UPDATED")
+    C_Timer.NewTicker(0.25, Watch)
     HookContainers()
     -- Les cadres style raid sont créés à la première entrée dans un groupe, après le chargement :
     -- on surveille leur création pour les reprendre aussitôt, sans attendre le prochain événement.
