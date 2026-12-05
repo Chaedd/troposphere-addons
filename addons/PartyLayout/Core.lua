@@ -268,6 +268,49 @@ local function Watch()
 end
 
 -------------------------------------------------------------------------------
+-- Combat : Blizzard ne replace plus le groupe
+-- À chaque GROUP_ROSTER_UPDATE, UNIT_PET (familier invoqué, mort, renvoyé) ou LFG_UPDATE, Blizzard
+-- refait la disposition de tout le groupe (CompactPartyFrame:RefreshMembers, PartyFrame:Layout),
+-- même en combat. Ces événements arrivent sans arrêt en extérieur (Maleterres…), et en combat
+-- l'addon n'a pas le droit de remettre les cadres : ils restaient à la place de Blizzard jusqu'à
+-- la fin du combat. Dans un groupe (pas un raid), les cadres gardent toujours les mêmes unités
+-- (player, party1…) : ces passages ne font que les replacer. On les coupe donc pendant le combat.
+-- Les cadres eux-mêmes gardent leurs événements : vie, mana, auras, portée restent à jour.
+-------------------------------------------------------------------------------
+
+local MUTE = {
+  { "CompactRaidFrameContainer", { "GROUP_ROSTER_UPDATE", "UNIT_PET", "LFG_UPDATE" } },
+  { "CompactPartyFrame", { "GROUP_ROSTER_UPDATE" } },
+  { "PartyFrame", { "GROUP_ROSTER_UPDATE" } },
+}
+local muted = {}          -- { cadre, événement } coupés pour le combat en cours
+
+local function UnmuteBlizzard()
+  for i = #muted, 1, -1 do
+    local m = muted[i]
+    pcall(m[1].RegisterEvent, m[1], m[2])
+    muted[i] = nil
+  end
+end
+
+-- Appelé sur PLAYER_REGEN_DISABLED, juste avant le verrouillage du combat.
+local function MuteBlizzard()
+  if #muted > 0 or not (DB and DB.enabled) or not IsInGroup() or IsInRaid() then return end
+  for _, entry in ipairs(MUTE) do
+    local f = _G[entry[1]]
+    if f and f.IsEventRegistered then
+      for _, event in ipairs(entry[2]) do
+        local ok, on = pcall(f.IsEventRegistered, f, event)
+        if ok and not secret(on) and on and pcall(f.UnregisterEvent, f, event) then
+          muted[#muted + 1] = { f, event }
+        end
+      end
+    end
+  end
+end
+ns.UnmuteBlizzard = UnmuteBlizzard
+
+-------------------------------------------------------------------------------
 -- Poignées : un rectangle par place, à glisser et à étirer
 -------------------------------------------------------------------------------
 
@@ -807,16 +850,21 @@ ev:SetScript("OnEvent", function(self, event, arg1)
     ApplySoon()
     C_Timer.After(1, ApplyAll)
   elseif event == "PLAYER_REGEN_DISABLED" then
+    MuteBlizzard()
     if unlocked then
       SetUnlocked(false)
       Print("combat : cadres verrouillés jusqu'à la fin du combat.")
     end
     SyncGui()
   elseif event == "PLAYER_REGEN_ENABLED" then
+    UnmuteBlizzard()
     ApplyAll()
     if gui and gui:IsShown() then SetUnlocked(true) end
     SyncGui()
   else
+    -- Le groupe devient un raid en plein combat : les cadres changent d'unités (raid1…),
+    -- Blizzard doit pouvoir les refaire tout de suite.
+    if event == "GROUP_ROSTER_UPDATE" and #muted > 0 and IsInRaid() then UnmuteBlizzard() end
     ApplySoon()
   end
 end)

@@ -65,13 +65,28 @@ local function GetDebuff(unit, index, filter)
   end
 end
 
+-- Ordre fixe demandé au jeu : d'abord les auras que tu as posées, puis celles que tu peux poser,
+-- puis par ordre d'arrivée. Une icône garde ainsi sa place d'une mise à jour à l'autre.
+local SORT_DEFAULT = (Enum and Enum.UnitAuraSortRule and Enum.UnitAuraSortRule.Default) or 1
+
 -- Toutes les auras d'une unité pour un filtre : liste de { a = données, index = position ou nil }.
--- Sur les clients récents, en combat en instance, le jeu interdit de lire les auras des autres
--- une par une (GetAuraDataByIndex lève une erreur) : on passe alors par leurs identifiants d'aura.
+-- 1) GetUnitAuras, triée par le jeu : même ordre en combat et hors combat.
+-- 2) Sinon, lecture une par une (GetAuraDataByIndex).
+-- 3) Sur les clients récents, en combat en instance, le jeu interdit la lecture une par une :
+--    on passe alors par les identifiants d'aura, triés de la même façon.
 -- Tout est protégé par pcall : si le jeu refuse tout, la liste est vide, sans erreur Lua.
 local function AuraList(unit, filter)
   local list = {}
   local api = C_UnitAuras
+  if api and api.GetUnitAuras then
+    local ok, auras = pcall(api.GetUnitAuras, unit, filter, nil, SORT_DEFAULT)
+    if ok and type(auras) == "table" then
+      for _, a in ipairs(auras) do
+        if type(a) == "table" then list[#list + 1] = { a = a } end
+      end
+      return list
+    end
+  end
   if not (api and api.GetAuraDataByIndex) then
     for index = 1, 40 do
       local a = GetDebuff(unit, index, filter)
@@ -92,7 +107,7 @@ local function AuraList(unit, filter)
 
   list = {}
   if api.GetUnitAuraInstanceIDs and api.GetAuraDataByAuraInstanceID then
-    local ok, ids = pcall(api.GetUnitAuraInstanceIDs, unit, filter)
+    local ok, ids = pcall(api.GetUnitAuraInstanceIDs, unit, filter, nil, SORT_DEFAULT)
     if ok and type(ids) == "table" then
       for _, id in ipairs(ids) do
         local ok2, a = pcall(api.GetAuraDataByAuraInstanceID, unit, id)
@@ -181,8 +196,10 @@ local function IconOnEnter(self)
   elseif buff then
     if self.auraInstanceID and GameTooltip.SetUnitBuffByAuraInstanceID then
       GameTooltip:SetUnitBuffByAuraInstanceID(self.unit, self.auraInstanceID, self.filter)
-    else
+    elseif self.index then
       GameTooltip:SetUnitBuff(self.unit, self.index, self.filter)
+    else
+      return
     end
   elseif self.auraInstanceID and GameTooltip.SetUnitDebuffByAuraInstanceID then
     GameTooltip:SetUnitDebuffByAuraInstanceID(self.unit, self.auraInstanceID, self.filter)
@@ -613,7 +630,11 @@ ev:SetScript("OnEvent", function(self, event, arg1)
     -- sans forcément envoyer d'événement de groupe après : sans ça, la rangée garde l'ancienne unité
     -- ou reste masquée jusqu'au prochain changement de groupe.
     if CompactUnitFrame_SetUnit then
-      hooksecurefunc("CompactUnitFrame_SetUnit", function(frame)
+      hooksecurefunc("CompactUnitFrame_SetUnit", function(frame, unit)
+        -- Blizzard rappelle SetUnit à chaque mise à jour du groupe, souvent avec la même unité :
+        -- on ne refait la mise en place que si l'unité du cadre a vraiment changé.
+        local row = rows[frame]
+        if row and row:IsShown() and not secret(unit) and row.unit == unit then return end
         for i = 1, 5 do
           if frame == _G["CompactPartyFrameMember" .. i] then LayoutSoon() return end
         end
@@ -915,7 +936,7 @@ function ns:Debug()
       for i, e in ipairs(list) do
         local a = e.a
         Print(("    %d. %s, sort %s, type %s, toujours=%s%s"):format(i, Show(a.name), Show(a.spellId),
-          Show(a.dispelName), Show(IsAlways(a)), e.index and "" or " (lu par identifiant)"))
+          Show(a.dispelName), Show(IsAlways(a)), e.index and " (lu un par un)" or ""))
       end
     end
   end
