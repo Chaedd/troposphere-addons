@@ -49,6 +49,22 @@ local function secret(v) return issecretvalue and issecretvalue(v) or false end
 -- La valeur si elle est lisible, sinon nil.
 local function plain(v) if secret(v) then return nil end return v end
 
+-- /pdb trace : journal des disparitions d'icônes, gardé dans PartyDebuffsDB.trace (300 lignes au plus)
+-- pour être relu après /reload ou une déconnexion.
+local tracing = false
+local function Trace(fmt, ...)
+  if not tracing then return end
+  local ok, line = pcall(string.format, fmt, ...)
+  if not ok then line = fmt end
+  line = ("%s %s"):format(date("%H:%M:%S"), line)
+  local t = DB.trace
+  t[#t + 1] = line
+  if #t > 300 then table.remove(t, 1) end
+end
+
+-- Comment la dernière liste d'auras a été lue, pour le journal.
+local lastPath = ""
+
 -------------------------------------------------------------------------------
 -- Lecture des debuffs
 -------------------------------------------------------------------------------
@@ -84,8 +100,12 @@ local function AuraList(unit, filter)
       for _, a in ipairs(auras) do
         if type(a) == "table" then list[#list + 1] = { a = a } end
       end
+      lastPath = "liste:" .. #list
       return list
     end
+    lastPath = ok and ("liste refusée(" .. type(auras) .. ") ") or ("liste erreur(" .. tostring(auras) .. ") ")
+  else
+    lastPath = ""
   end
   if not (api and api.GetAuraDataByIndex) then
     for index = 1, 40 do
@@ -103,7 +123,7 @@ local function AuraList(unit, filter)
     if not a then break end
     list[#list + 1] = { a = a, index = index }
   end
-  if not blocked then return list end
+  if not blocked then lastPath = lastPath .. "index:" .. #list return list end
 
   list = {}
   if api.GetUnitAuraInstanceIDs and api.GetAuraDataByAuraInstanceID then
@@ -115,6 +135,7 @@ local function AuraList(unit, filter)
       end
     end
   end
+  lastPath = lastPath .. "ids:" .. #list
   return list
 end
 
@@ -342,9 +363,157 @@ local function PlaceIcons(row)
   end
 end
 
+-------------------------------------------------------------------------------
+-- Affichage par le conteneur d'auras de Blizzard
+-- Depuis Forever 1.60.1, en combat, le jeu refuse à un addon toute lecture des auras
+-- (« Auras cannot be accessed when secret while tainted ») : toutes les icônes disparaissaient
+-- à chaque combat. Le conteneur d'auras de Blizzard (CustomAuraContainerTemplate) lit et affiche
+-- les auras dans son propre code protégé, donc aussi en combat. L'addon ne fait que le régler :
+-- unité, filtres, taille, apparence des icônes. Infobulles comprises.
+-------------------------------------------------------------------------------
+
+-- Trois groupes, dans cet ordre. Les filtres ne se recoupent pas : pas de doublon.
+local GROUPS = {
+  { key = "dispel", filter = "HARMFUL|RAID" },   -- debuffs que tu peux dissiper
+  { key = "other",  filter = "HARMFUL|!RAID" },  -- les autres debuffs
+  { key = "buff",   filter = "HELPFUL" },        -- buffs
+}
+
+local containerOK                 -- nil : pas encore essayé ; false : indisponible
+local auraButtons = {}            -- icône du conteneur → son chrono, pour les réglages
+
+local function ContainerAvailable()
+  if containerOK ~= nil then return containerOK end
+  if C_AddOns and C_AddOns.IsAddOnLoaded and not C_AddOns.IsAddOnLoaded("Blizzard_AuraContainer")
+     and C_AddOns.LoadAddOn then
+    pcall(C_AddOns.LoadAddOn, "Blizzard_AuraContainer")
+  end
+  containerOK = (AuraContainerSortMethod ~= nil and CustomAuraContainerGroupDefaultOptions ~= nil) and true or false
+  return containerOK
+end
+
+-- Appelé par Blizzard à la création de chaque icône d'un groupe : on lui donne son apparence.
+local function InitButton(kind)
+  return function(b)
+    local s = DB.size
+    b:SetSize(s, s)
+    local t = kind == "dispel" and 2 or 1
+    local border = b:CreateTexture(nil, "BACKGROUND")
+    border:SetColorTexture(1, 1, 1)
+    border:SetPoint("TOPLEFT", -t, t)
+    border:SetPoint("BOTTOMRIGHT", t, -t)
+    local icon = b:CreateTexture(nil, "ARTWORK")
+    icon:SetAllPoints()
+    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    local v = kind == "other" and 0.7 or 1
+    icon:SetVertexColor(v, v, v)
+    local cd = CreateFrame("Cooldown", nil, b, "CooldownFrameTemplate")
+    cd:SetAllPoints()
+    cd:SetReverse(true)
+    cd:SetDrawEdge(false)
+    cd:SetHideCountdownNumbers(not DB.showTimer)
+    -- Le compteur passe au-dessus du chrono.
+    local overlay = CreateFrame("Frame", nil, b)
+    overlay:SetAllPoints()
+    overlay:SetFrameLevel(cd:GetFrameLevel() + 1)
+    local count = overlay:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
+    count:SetPoint("BOTTOMRIGHT", 2, -1)
+
+    b:SetIcon(icon)
+    b:SetDurationCooldown(cd)
+    b:SetApplicationCount(count)
+    if kind == "dispel" then
+      -- Bordure à la couleur du type (magie, poison…), posée par Blizzard sur notre texture.
+      b:AddDispelTypeTexture(border, {
+        style = Enum.CustomAuraButtonDispelTypeTextureStyle.PreserveAsset,
+        showWithoutDispelType = true,
+      })
+    else
+      local c = kind == "buff" and BUFF_COLOR or OTHER_COLOR
+      border:SetVertexColor(c[1], c[2], c[3])
+    end
+    if b.SetMouseClickEnabled then b:SetMouseClickEnabled(false) end -- les clics traversent l'icône
+    auraButtons[b] = cd
+  end
+end
+
+local function GroupLayout()
+  local s = DB.size
+  return { elementWidth = s, elementHeight = s, elementSpacing = GAP, lineSpacing = GAP,
+           groupSpacing = GAP, groupLineSpacing = GAP }
+end
+
+-- Applique les réglages (groupes affichés, taille, nombre d'icônes) à un conteneur.
+local function ConfigureContainer(c)
+  local _, max, cols = RowGeometry()
+  local s = DB.size
+  c:SetFlowLayoutMaximumLineSize(cols * (s + GAP) - GAP + 0.5)
+  local shown = {
+    dispel = DB.showDebuffs,
+    other = DB.showDebuffs and not DB.onlyDispellable,
+    buff = DB.showBuffs,
+  }
+  for _, g in ipairs(GROUPS) do
+    c:SetAuraGroupEnabled(g.key, shown[g.key] and true or false)
+    c:SetAuraGroupMaxFrameCount(g.key, max)
+    c:SetAuraGroupLayout(g.key, GroupLayout())
+  end
+end
+
+local function NewContainer(row)
+  if not ContainerAvailable() then return nil end
+  local ok, c = pcall(CreateFrame, "AuraContainer", nil, row, "CustomAuraContainerTemplate")
+  if not (ok and c) then containerOK = false return nil end
+  local okSetup, err = pcall(function()
+    if c.SetEditModePreviewEnabled then c:SetEditModePreviewEnabled(false) end
+    c:SetPoint("TOPLEFT", row, "TOPLEFT")
+    for i, g in ipairs(GROUPS) do
+      local _, max = RowGeometry()
+      c:AddAuraGroup(g.key, g.filter, {
+        maxFrameCount = max,
+        initializeFrame = InitButton(g.key),
+        sortMethod = AuraContainerSortMethod.Default,
+        layout = GroupLayout(),
+      })
+    end
+    ConfigureContainer(c)
+    c:SetEnabled(true)
+  end)
+  if not okSetup then
+    containerOK = false
+    c:Hide()
+    geterrorhandler()(err)
+    return nil
+  end
+  return c
+end
+
+-- Résumé des réglages qui touchent les conteneurs : s'il change, on les règle à nouveau.
+local function ConfigKey()
+  return table.concat({ DB.size, DB.boxW, DB.boxH, tostring(DB.showDebuffs), tostring(DB.onlyDispellable),
+                        tostring(DB.showBuffs), tostring(DB.showTimer) }, ":")
+end
+
+-- Taille et chrono des icônes déjà créées. Elles ne se touchent plus quand les auras
+-- sont protégées (combat) : pcall, et on réessaie au prochain changement.
+local buttonsKey
+local function RefreshButtons(key)
+  if buttonsKey == key then return end
+  buttonsKey = key
+  for b, cd in pairs(auraButtons) do
+    pcall(b.SetSize, b, DB.size, DB.size)
+    pcall(cd.SetHideCountdownNumbers, cd, not DB.showTimer)
+  end
+end
+
 local function AnchorRow(row)
   local f = row.owner
   row:ClearAllPoints()
+  -- Une rangée sans taille n'affiche pas le conteneur de Blizzard : elle prend toujours celle de la grille.
+  if not row.isBox then
+    local s, _, cols, lines = RowGeometry(row)
+    row:SetSize(cols * (s + GAP) - GAP, lines * (s + GAP) - GAP)
+  end
   if row.isBox then
     row:SetAllPoints(f)
   elseif DB.position == "droite" then
@@ -360,8 +529,36 @@ local function UpdateRow(row)
   local _, max = RowGeometry(row)
 
   -- En mode /pdb, la souris sert à déplacer ton cadre : pas d'infobulle sur ses icônes.
+  local paths = {}
+  local function Read(filter)
+    local list = AuraList(unit, filter)
+    paths[#paths + 1] = filter .. "=" .. lastPath
+    return list
+  end
   local mouse = not (setMode and row.isBox)
   local fake = (testMode or (setMode and row.isBox)) and TEST_AURAS or nil
+
+  -- Vraies auras : le conteneur de Blizzard s'en charge, l'addon ne lit rien lui-même.
+  if not fake and unit then
+    row.container = row.container or NewContainer(row)
+  end
+  if row.container then
+    if fake or not unit then
+      row.container:Hide()
+    else
+      local key = ConfigKey()
+      if row.cfgKey ~= key then
+        row.cfgKey = key
+        pcall(ConfigureContainer, row.container)
+        RefreshButtons(key)
+      end
+      if row.container:GetUnit() ~= unit then row.container:SetUnit(unit) end
+      row.container:Show()
+      for i = 1, #row.icons do row.icons[i]:Hide() end
+      row.lastShown = nil
+      return
+    end
+  end
 
   if fake then
     -- Faux debuffs : mêmes règles que les vrais (dissipables d'abord, limite, Âme affaiblie toujours).
@@ -401,7 +598,7 @@ local function UpdateRow(row)
     if DB.showDebuffs then
       -- 1) Debuffs que tu peux dissiper, mis en avant.
       local dispellable = {}
-      for _, e in ipairs(AuraList(unit, "HARMFUL|RAID")) do
+      for _, e in ipairs(Read("HARMFUL|RAID")) do
         if shown >= max then break end
         local a, index = e.a, e.index
         local key = AuraKey(a)
@@ -418,7 +615,7 @@ local function UpdateRow(row)
         end
       end
       -- 3) Tous les autres debuffs, en plus discret.
-      for _, e in ipairs(AuraList(unit, "HARMFUL")) do
+      for _, e in ipairs(Read("HARMFUL")) do
         local a, index = e.a, e.index
         local key = AuraKey(a)
         if not (key and dispellable[key]) then
@@ -430,7 +627,7 @@ local function UpdateRow(row)
     end
     -- 3) Les buffs, après les debuffs, dans la place qui reste.
     if DB.showBuffs then
-      for _, e in ipairs(AuraList(unit, "HELPFUL")) do
+      for _, e in ipairs(Read("HELPFUL")) do
         if shown >= max then break end
         local a, index = e.a, e.index
         Show(index, "HELPFUL", a, "buff")
@@ -439,6 +636,12 @@ local function UpdateRow(row)
   end
 
   for i = shown + 1, #row.icons do row.icons[i]:Hide() end
+  if tracing and not fake and row.lastShown and shown < row.lastShown then
+    Trace("%s : %d -> %d icônes, combat=%s, existe=%s, visible=%s, alpha=%.2f | %s",
+      tostring(unit), row.lastShown, shown, tostring(InCombatLockdown()), tostring(unit and UnitExists(unit)),
+      tostring(row:IsVisible()), plain(row:GetEffectiveAlpha()) or -1, table.concat(paths, " "))
+  end
+  row.lastShown = shown
   local size, _, cols = RowGeometry(row)
   local key = size .. ":" .. max .. ":" .. cols .. ":" .. #row.icons .. ":" .. tostring(setMode)
   if shown > 0 and row.sized ~= key then
@@ -452,6 +655,11 @@ local function NewRow(frame)
   local row = CreateFrame("Frame", nil, frame)
   row.owner, row.icons = frame, {}
   row:SetFrameStrata("MEDIUM")
+  row:SetScript("OnHide", function(self)
+    Trace("%s : rangée masquée (cadre visible=%s, montré=%s)", tostring(self.unit),
+      tostring(frame:IsVisible()), tostring(frame:IsShown()))
+  end)
+  row:SetScript("OnShow", function(self) Trace("%s : rangée affichée", tostring(self.unit)) end)
   return row
 end
 
@@ -566,7 +774,8 @@ local function PartyFrames()
   return list
 end
 
-local function Layout()
+local function Layout(reason)
+  Trace("mise en place des rangées (%s)", tostring(reason))
   local used = {}
   for _, entry in ipairs(PartyFrames()) do
     local frame, unit = entry[1], entry[2]
@@ -587,10 +796,12 @@ ns.Layout = Layout
 
 -- Plusieurs événements arrivent souvent d'un coup : on ne refait la mise en place qu'une fois.
 local pending = false
-local function LayoutSoon()
+local pendingReason
+local function LayoutSoon(reason)
   if pending then return end
+  pendingReason = type(reason) == "string" and reason or "?"
   pending = true
-  C_Timer.After(0, function() pending = false; Layout() end)
+  C_Timer.After(0, function() pending = false; Layout(pendingReason) end)
 end
 
 -------------------------------------------------------------------------------
@@ -601,8 +812,8 @@ local containerHooked = false
 local function HookContainer()
   if containerHooked or not CompactPartyFrame then return end
   containerHooked = true
-  CompactPartyFrame:HookScript("OnShow", LayoutSoon)
-  CompactPartyFrame:HookScript("OnHide", LayoutSoon)
+  CompactPartyFrame:HookScript("OnShow", function() LayoutSoon("cadres style raid affichés") end)
+  CompactPartyFrame:HookScript("OnHide", function() LayoutSoon("cadres style raid masqués") end)
 end
 
 local ev = CreateFrame("Frame")
@@ -613,18 +824,20 @@ ev:SetScript("OnEvent", function(self, event, arg1)
     PartyDebuffsDB = PartyDebuffsDB or {}
     DB = PartyDebuffsDB
     for k, v in pairs(defaults) do if DB[k] == nil then DB[k] = v end end
+    DB.trace = DB.trace or {}
+    tracing = DB.tracing or false
     CreateBox()
     self:UnregisterEvent("ADDON_LOADED")
     self:RegisterEvent("PLAYER_ENTERING_WORLD")
     self:RegisterEvent("GROUP_ROSTER_UPDATE")
     self:RegisterEvent("UNIT_AURA")
     if EventRegistry and EventRegistry.RegisterCallback then
-      pcall(EventRegistry.RegisterCallback, EventRegistry, "EditMode.Exit", LayoutSoon, ns)
+      pcall(EventRegistry.RegisterCallback, EventRegistry, "EditMode.Exit", function() LayoutSoon("mode Édition") end, ns)
     end
     HookContainer()
     -- CompactPartyFrame n'existe qu'à la première entrée dans un groupe : on s'y accroche à sa création.
     if CompactPartyFrame_Generate then
-      hooksecurefunc("CompactPartyFrame_Generate", function() HookContainer(); LayoutSoon() end)
+      hooksecurefunc("CompactPartyFrame_Generate", function() HookContainer(); LayoutSoon("création des cadres style raid") end)
     end
     -- Blizzard change l'unité d'un cadre (arrivée d'un joueur, tri par rôle, fin d'un chargement)
     -- sans forcément envoyer d'événement de groupe après : sans ça, la rangée garde l'ancienne unité
@@ -636,21 +849,21 @@ ev:SetScript("OnEvent", function(self, event, arg1)
         local row = rows[frame]
         if row and row:IsShown() and not secret(unit) and row.unit == unit then return end
         for i = 1, 5 do
-          if frame == _G["CompactPartyFrameMember" .. i] then LayoutSoon() return end
+          if frame == _G["CompactPartyFrameMember" .. i] then LayoutSoon("unité changée") return end
         end
       end)
     end
   elseif event == "PLAYER_ENTERING_WORLD" then
     -- Après un écran de chargement, les unités des cadres arrivent parfois un peu plus tard.
-    LayoutSoon()
-    C_Timer.After(1, Layout)
+    LayoutSoon(event)
+    C_Timer.After(1, function() Layout(event .. " +1 s") end)
   elseif event == "UNIT_AURA" then
     if secret(arg1) then return end
     for _, row in pairs(rows) do
       if row.unit == arg1 then UpdateRow(row) end
     end
   else
-    LayoutSoon()
+    LayoutSoon(event)
   end
 end)
 
@@ -854,6 +1067,7 @@ local function Help()
   Print("  /pdb : ouvre la fenêtre de réglages (tous les réglages, et la grille de tes auras à la souris)")
   Print("  /pdb test : affiche de faux debuffs pour voir le rendu")
   Print("  /pdb debug : liste dans le chat les debuffs lus par l'addon")
+  Print("  /pdb trace : note chaque disparition d'icônes (gardé après /reload), /pdb trace efface : vide le journal")
   Print("  /pdb reset : réglages par défaut")
   Print("  /pdb aide : cette liste")
 end
@@ -884,6 +1098,21 @@ SlashCmdList.PARTYDEBUFFS = function(msg)
     return
   elseif cmd == "debug" then
     ns:Debug()
+    return
+  elseif cmd == "trace" then
+    if arg == "efface" then
+      wipe(DB.trace)
+      Print("journal vidé.")
+      return
+    end
+    tracing = not tracing
+    DB.tracing = tracing
+    if tracing then
+      Trace("--- début du journal, version %s, jeu %s ---", VERSION, tostring((select(4, GetBuildInfo()))))
+      Print("journal activé : joue normalement, puis tape /reload pour l'enregistrer. Retape /pdb trace pour l'arrêter.")
+    else
+      Print("journal arrêté (" .. #DB.trace .. " lignes). Tape /reload pour l'enregistrer.")
+    end
     return
   elseif cmd == "test" then
     testMode = not testMode
@@ -918,6 +1147,8 @@ function ns:Debug()
     Show(CompactPartyFrame and CompactPartyFrame:IsShown() or false)))
   Print("API : C_UnitAuras.GetAuraDataByIndex=" .. Show(C_UnitAuras and C_UnitAuras.GetAuraDataByIndex and true or false)
         .. ", UnitDebuff=" .. Show(UnitDebuff and true or false))
+  Print("affichage : " .. (ContainerAvailable() and "conteneur d'auras de Blizzard (marche en combat)"
+                                               or "lecture par l'addon (vide en combat)"))
   for id in pairs(ALWAYS) do Print(("toujours affiché : sort %d = %s"):format(id, Show(SpellName(id)))) end
 
   local units = { "player", "party1", "party2", "party3", "party4" }
@@ -928,6 +1159,22 @@ function ns:Debug()
       Print(("%s (%s) : rangée=%s, visible=%s, icônes=%d"):format(unit, Show(UnitName(unit)),
         row and (row.owner:GetName() or "?") or "aucune", Show(row and row:IsVisible() or false),
         row and #row.icons or 0))
+      local c = row and row.container
+      if c then
+        local ok, info = pcall(function()
+          local w, h = row:GetSize()
+          local counts = {}
+          for _, g in ipairs(GROUPS) do
+            counts[#counts + 1] = g.key .. "=" .. tostring(c:GetAuraGroupFrameCount(g.key))
+              .. (c:IsAuraGroupEnabled(g.key) and "" or "(off)")
+          end
+          return ("    conteneur : unité=%s, actif=%s, visible=%s, rangée %dx%d, icônes créées %s"):format(
+            Show(c:GetUnit()), Show(c:IsEnabled()), Show(c:IsVisible()), w or 0, h or 0, table.concat(counts, " "))
+        end)
+        Print(ok and info or ("    conteneur : erreur " .. tostring(info)))
+      elseif row then
+        Print("    pas de conteneur sur cette rangée")
+      end
       local found = FindAlways(unit)
       Print(("    recherche par identifiant (Âme affaiblie…) : %d trouvé(s)%s"):format(#found,
         found[1] and (", aura " .. Show(found[1].auraInstanceID)) or ""))
