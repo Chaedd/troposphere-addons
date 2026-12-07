@@ -33,6 +33,29 @@ local gui
 local function Print(s) DEFAULT_CHAT_FRAME:AddMessage("|cff44aaffPartyLayout|r : " .. s) end
 local function secret(v) return issecretvalue and issecretvalue(v) or false end
 local function round(v) return math.floor(v + 0.5) end
+
+-- /plo trace : journal de ce qui déplace les cadres, gardé dans PartyLayoutDB.trace (300 lignes au plus)
+-- pour être relu après /reload ou une déconnexion.
+local tracing = false
+local function Trace(fmt, ...)
+  if not tracing then return end
+  local ok, line = pcall(string.format, fmt, ...)
+  if not ok then line = fmt end
+  local t = DB.trace
+  t[#t + 1] = date("%H:%M:%S") .. " " .. line
+  if #t > 300 then table.remove(t, 1) end
+end
+
+-- Fonction de Blizzard qui a déplacé un cadre : la première ligne de la pile hors de PartyLayout.
+local function Caller()
+  local stack = debugstack and debugstack(3, 6, 0) or ""
+  for line in stack:gmatch("[^\n]+") do
+    if not line:find("PartyLayout") and not line:find("%[C%]") then
+      return (line:gsub("^.-Interface[/\\]AddOns[/\\]", ""):gsub("%s+", " ")):sub(1, 140)
+    end
+  end
+  return "?"
+end
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
 
 -------------------------------------------------------------------------------
@@ -188,10 +211,23 @@ local function ApplySoon()
   C_Timer.After(0, function() scheduled = false; ApplyAll() end)
 end
 
+-- Place actuelle d'un cadre. Blizzard recycle ses cadres classiques (réserve de cadres) : un même
+-- cadre peut passer de la place 1 à la place 3. On ne se fie donc pas à la place notée au crochet.
+local function SlotOf(style, f)
+  for i = 1, SLOTS[style] do
+    if GetFrame(style, i) == f then return i end
+  end
+end
+
 local function OnBlizzardChange(f)
   if applying or not DB or not DB.enabled then return end
-  local slot = hooked[f]
-  if type(slot) == "table" and slot.style == Style() then ApplyFrame(slot.style, slot.index) end
+  local style = Style()
+  local i = SlotOf(style, f)
+  if InCombatLockdown() then
+    if i then Trace("combat : place %d déplacée par %s", i, Caller()) end
+  elseif i then
+    ApplyFrame(style, i)
+  end
   ApplySoon()
 end
 
@@ -260,6 +296,7 @@ local function Watch()
     if f and s and s.x and not (m and (m.moving or m.sizing)) then
       local ok, inPlace = pcall(InPlace, style, f, s)
       if ok and not inPlace then
+        Trace("place %d remise par la vérification régulière (aucun crochet ne l'a vue bouger)", i)
         HookFrame(f, style, i)
         ApplyFrame(style, i)
       end
@@ -278,10 +315,37 @@ end
 -- Les cadres eux-mêmes gardent leurs événements : vie, mana, auras, portée restent à jour.
 -------------------------------------------------------------------------------
 
+-- Répartiteur d'événements général de Blizzard (GameEvent) : sur GROUP_ROSTER_UPDATE, il appelle
+-- UpdateRaidAndPartyFrames, qui masque tous les cadres classiques du groupe, les réaffiche et les
+-- replace. C'est une frame sans nom : on la reconnaît à des événements qu'elle seule écoute.
+-- On ne touche jamais à ses fonctions GameEvent.* (ça contaminerait le code de Blizzard) :
+-- seulement à l'inscription de la frame à l'événement, comme pour les autres.
+local gameEventFrame
+local function FindGameEventFrame()
+  if gameEventFrame ~= nil then return gameEventFrame or nil end
+  gameEventFrame = false
+  local function has(f, event)
+    local ok, on = pcall(f.IsEventRegistered, f, event)
+    return ok and not secret(on) and on == true
+  end
+  local f = EnumerateFrames and EnumerateFrames()
+  while f do
+    local okName, name = pcall(f.GetName, f)
+    if okName and name == nil and f.IsEventRegistered and has(f, "TRADE_REQUEST")
+       and has(f, "BARBER_SHOP_OPEN") and has(f, "CHANNEL_PASSWORD_REQUEST") then
+      gameEventFrame = f
+      break
+    end
+    f = EnumerateFrames(f)
+  end
+  return gameEventFrame or nil
+end
+
 local MUTE = {
   { "CompactRaidFrameContainer", { "GROUP_ROSTER_UPDATE", "UNIT_PET", "LFG_UPDATE" } },
   { "CompactPartyFrame", { "GROUP_ROSTER_UPDATE" } },
   { "PartyFrame", { "GROUP_ROSTER_UPDATE" } },
+  { FindGameEventFrame, { "GROUP_ROSTER_UPDATE" } },
 }
 local muted = {}          -- { cadre, événement } coupés pour le combat en cours
 
@@ -297,7 +361,8 @@ end
 local function MuteBlizzard()
   if #muted > 0 or not (DB and DB.enabled) or not IsInGroup() or IsInRaid() then return end
   for _, entry in ipairs(MUTE) do
-    local f = _G[entry[1]]
+    local f
+    if type(entry[1]) == "function" then f = entry[1]() else f = _G[entry[1]] end
     if f and f.IsEventRegistered then
       for _, event in ipairs(entry[2]) do
         local ok, on = pcall(f.IsEventRegistered, f, event)
@@ -307,6 +372,8 @@ local function MuteBlizzard()
       end
     end
   end
+  Trace("combat : %d événements de Blizzard coupés (répartiteur trouvé : %s)", #muted,
+    tostring(gameEventFrame and true or false))
 end
 ns.UnmuteBlizzard = UnmuteBlizzard
 
@@ -823,6 +890,8 @@ ev:SetScript("OnEvent", function(self, event, arg1)
     for k, v in pairs(defaults) do if DB[k] == nil then DB[k] = v end end
     DB.layouts = DB.layouts or {}
     DB.free = DB.free or {}
+    DB.trace = DB.trace or {}
+    tracing = DB.tracing or false
     self:UnregisterEvent("ADDON_LOADED")
     self:RegisterEvent("PLAYER_ENTERING_WORLD")
     self:RegisterEvent("GROUP_ROSTER_UPDATE")
@@ -879,14 +948,32 @@ local function Help()
   Print("  /plo aligner : remet les cadres alignés, avec l'espacement choisi")
   Print("  /plo on | off : active ou désactive la disposition libre (" .. (DB.enabled and "active" or "désactivée") .. ")")
   Print("  /plo reset : réglages par défaut")
+  Print("  /plo trace : note ce qui déplace les cadres (gardé après /reload), /plo trace efface : vide le journal")
 end
 
 SLASH_PARTYLAYOUT1 = "/plo"
 SLASH_PARTYLAYOUT2 = "/partylayout"
 SlashCmdList.PARTYLAYOUT = function(msg)
-  local cmd = (msg or ""):lower():match("^%s*(%S*)")
+  local cmd, arg = (msg or ""):lower():match("^%s*(%S*)%s*(.-)%s*$")
   if cmd == "" or cmd == "set" then
     ToggleGui()
+    return
+  end
+  if cmd == "trace" then
+    if arg == "efface" then
+      wipe(DB.trace)
+      Print("journal vidé.")
+      return
+    end
+    tracing = not tracing
+    DB.tracing = tracing
+    if tracing then
+      Trace("--- début du journal, version %s, jeu %s, style %s ---", VERSION,
+        tostring((select(4, GetBuildInfo()))), Style())
+      Print("journal activé : joue normalement, puis tape /reload pour l'enregistrer. Retape /plo trace pour l'arrêter.")
+    else
+      Print("journal arrêté (" .. #DB.trace .. " lignes). Tape /reload pour l'enregistrer.")
+    end
     return
   end
   if InCombatLockdown() and cmd ~= "aide" and cmd ~= "help" then
